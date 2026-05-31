@@ -34,7 +34,7 @@
 
 // export default sendMail;
 
-import sgMail from "@sendgrid/mail";
+import { Resend } from "resend";
 import ejs from "ejs";
 import path from "path";
 
@@ -46,15 +46,15 @@ interface EmailOptions {
 }
 
 // 🔒 Validate env variables once at startup
-if (!process.env.SENDGRID_API_KEY) {
-  throw new Error("SENDGRID_API_KEY is missing in environment variables");
+if (!process.env.RESEND_API_KEY) {
+  throw new Error("RESEND_API_KEY is missing in environment variables");
 }
 
-if (!process.env.SENDGRID_FROM_EMAIL) {
-  throw new Error("SENDGRID_FROM_EMAIL is missing in environment variables");
+if (!process.env.RESEND_FROM_EMAIL) {
+  throw new Error("RESEND_FROM_EMAIL is missing in environment variables");
 }
 
-sgMail.setApiKey(process.env.SENDGRID_API_KEY);
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 const sendMail = async (options: EmailOptions): Promise<void> => {
   try {
@@ -71,20 +71,24 @@ const sendMail = async (options: EmailOptions): Promise<void> => {
       options.data
     );
 
-    // 📤 Send email via SendGrid API
-    await sgMail.send({
+    // 📤 Send email via Resend API
+    const response = await resend.emails.send({
+      from: process.env.RESEND_FROM_EMAIL as string,
       to: options.email,
-      from: process.env.SENDGRID_FROM_EMAIL as string,
       subject: options.subject,
       text: "Please view this email in an HTML-compatible client.",
       html,
     });
 
+    if (response.error) {
+      throw new Error(response.error.message);
+    }
+
     console.log(`✅ Email sent to ${options.email}`);
   } catch (error: any) {
     console.error(
-      "❌ SendGrid Error:",
-      error.response?.body || error.message
+      "❌ Resend Error:",
+      error.message
     );
     throw new Error("Email sending failed");
   }
