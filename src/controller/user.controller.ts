@@ -136,7 +136,7 @@ export const loginUser = CatchAsyncError(
         return next(new ErrorHandler("Please enter email and password", 400));
       }
       const user = await userModel.findOne({ email }).select("+password");
-      if (!user) {
+      if (!user || !user.password) {
         return next(new ErrorHandler('Invalid email or password', 400))
       }
       const isPassword = await user.comparePassword(password);
