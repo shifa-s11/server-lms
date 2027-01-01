@@ -145,12 +145,15 @@ async function rewriteFollowUpQuestion(
 }
 
 /**
- * Picks a single course to pin in Redis for public follow-ups only when
- * retrieval identifies one clear winner (either the sole course overview
- * or beating the runner-up by DOMINANT_SCORE_MARGIN).
+ * Picks a single course to pin in Redis for public follow-ups:
+ * 1. If the query clearly names one course title (ignoring duplicate course entries
+ *    with the exact same normalized name), pin the highest-scoring match.
+ * 2. Otherwise fall back to the vector score margin against the best course with a
+ *    DIFFERENT normalized name (so duplicate DB entries never cancel each other out).
  */
 function detectDominantCourse(
-  chunks: RetrievedChunk[]
+  chunks: RetrievedChunk[],
+  query: string
 ): ActiveCourseState | null {
   const bestByCourse = new Map<string, { courseName: string; score: number }>();
 
@@ -167,15 +170,78 @@ function detectDominantCourse(
   }
 
   const ranked = Array.from(bestByCourse.entries())
-    .map(([courseId, info]) => ({ courseId, ...info }))
+    .map(([courseId, info]) => ({
+      courseId,
+      ...info,
+      normalizedName: info.courseName.trim().toLowerCase(),
+    }))
     .sort((a, b) => b.score - a.score);
 
   if (ranked.length === 0) return null;
-  if (
-    ranked.length === 1 ||
-    ranked[0].score - ranked[1].score >= DOMINANT_SCORE_MARGIN
-  ) {
-    return { courseId: ranked[0].courseId, courseName: ranked[0].courseName };
+
+  // Lexical tie-breaker for queries that explicitly name a course (e.g. "MERN Bootcamp")
+  const STOP_WORDS = new Set([
+    "about", "course", "courses", "tell", "what", "which", "best",
+    "with", "from", "that", "this", "have", "does", "much", "price",
+    "prerequisites", "prerequisite", "learn", "more", "info", "details",
+  ]);
+  const queryTokens = Array.from(
+    new Set(
+      query
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3 && !STOP_WORDS.has(w))
+    )
+  );
+
+  if (queryTokens.length > 0) {
+    const byName = new Map<
+      string,
+      { courseId: string; courseName: string; score: number; overlap: number; exact: boolean }
+    >();
+    const lowerQuery = query.toLowerCase();
+
+    for (const c of ranked) {
+      if (!c.normalizedName || byName.has(c.normalizedName)) continue;
+      const nameWords = new Set(
+        c.normalizedName.split(/[^a-z0-9]+/).filter((w) => w.length >= 2)
+      );
+      const overlap = queryTokens.filter((t) => nameWords.has(t)).length;
+      const exact = lowerQuery.includes(c.normalizedName);
+      byName.set(c.normalizedName, {
+        courseId: c.courseId,
+        courseName: c.courseName,
+        score: c.score,
+        overlap,
+        exact,
+      });
+    }
+
+    const nameRanked = Array.from(byName.values()).sort((a, b) => {
+      if (b.overlap !== a.overlap) return b.overlap - a.overlap;
+      if (Number(b.exact) !== Number(a.exact)) return Number(b.exact) - Number(a.exact);
+      return b.score - a.score;
+    });
+
+    if (
+      nameRanked.length > 0 &&
+      nameRanked[0].overlap >= 2 &&
+      (nameRanked.length === 1 || nameRanked[0].overlap > nameRanked[1].overlap)
+    ) {
+      return {
+        courseId: nameRanked[0].courseId,
+        courseName: nameRanked[0].courseName,
+      };
+    }
+  }
+
+  // Score margin check against the best course with a DIFFERENT name
+  const top = ranked[0];
+  const firstDifferent = ranked.find(
+    (c) => c.normalizedName !== top.normalizedName
+  );
+  if (!firstDifferent || top.score - firstDifferent.score >= DOMINANT_SCORE_MARGIN) {
+    return { courseId: top.courseId, courseName: top.courseName };
   }
 
   return null;
@@ -270,7 +336,7 @@ async function prepareRagExecution({
       // Refresh TTL while user stays focused on the pinned course
       pinAction = { type: "set", course: activeCourse };
     } else {
-      const dominant = detectDominantCourse(chunks);
+      const dominant = detectDominantCourse(chunks, rewrite.query);
       if (dominant) {
         pinAction = { type: "set", course: dominant };
       } else if (activeCourse) {
