@@ -125,6 +125,15 @@ function parseRewriteResponse(
   }
 }
 
+function isExplicitActiveCourseFollowUp(question: string): boolean {
+  const q = question.toLowerCase();
+  // Comparison or switching phrases should NOT force-pin
+  if (/\b(compare|versus|vs\.?|other courses|another course|different course|all courses|which course)\b/.test(q)) {
+    return false;
+  }
+  return /\b(this course|that course|the course|its |it\b|does it|is it|how much|prerequisites?|syllabus|duration|rating|price)\b/.test(q);
+}
+
 async function rewriteFollowUpQuestion(
   question: string,
   history: ChatTurn[],
@@ -141,7 +150,11 @@ async function rewriteFollowUpQuestion(
     question,
   });
 
-  return parseRewriteResponse(raw, question, Boolean(activeCourse));
+  const parsed = parseRewriteResponse(raw, question, Boolean(activeCourse));
+  if (activeCourse && isExplicitActiveCourseFollowUp(question)) {
+    parsed.scope = "ACTIVE_COURSE";
+  }
+  return parsed;
 }
 
 /**
@@ -344,6 +357,20 @@ async function prepareRagExecution({
       }
     }
   }
+
+  console.log("[AI RAG]", {
+    mode,
+    historyLen: history.length,
+    activeCourse,
+    rewrite,
+    pinnedCourseId,
+    pinAction,
+    topSources: chunks.slice(0, 3).map((c) => ({
+      type: c.metadata?.type,
+      courseName: c.metadata?.courseName,
+      score: c.score,
+    })),
+  });
 
   const prompt = ChatPromptTemplate.fromMessages([
     ["system", SYSTEM_PROMPTS[mode]],
