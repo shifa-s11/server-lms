@@ -46,9 +46,13 @@ async function prepareChatContext(req: Request) {
     throw new ErrorHandler("courseId is required for mode 'course'", 400);
   }
 
-  const ownerId = req.user?._id
-    ? `user:${req.user._id}`
-    : `ip:${req.ip || req.socket.remoteAddress || "unknown"}`;
+  // In public mode, key memory by the random client sessionId (not req.ip),
+  // because cloud proxies/load balancers can change req.ip between requests.
+  // In enrolled course mode, always scope strictly to the authenticated userId.
+  const ownerId =
+    mode === "course" && req.user?._id
+      ? `user:${req.user._id}`
+      : "public_visitor";
 
   let activeSession: InstanceType<typeof ChatSessionModel> | null = null;
   let effectiveSessionId =
@@ -210,6 +214,7 @@ aiRouter.post(
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders?.();
 
     let clientDisconnected = false;

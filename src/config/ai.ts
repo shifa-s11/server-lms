@@ -14,6 +14,7 @@ export const chatModel = new ChatGroq({
   apiKey: groqApiKey,
   model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
   temperature: 0.2,
+  streaming: true,
 });
 
 /**
