@@ -11,8 +11,12 @@ import {
 } from "./retriever";
 import {
   appendChatHistory,
+  clearActiveCourse,
+  getActiveCourse,
   getChatHistory,
+  setActiveCourse,
   toLangChainMessages,
+  type ActiveCourseState,
   type ChatTurn,
 } from "./memory";
 
@@ -63,31 +67,118 @@ Rules:
 5. Never invent code, URLs, or facts outside <context>.`,
 };
 
+type RewriteScope = "ACTIVE_COURSE" | "GENERAL_OR_SWITCH";
+
+interface RewriteResult {
+  query: string;
+  scope: RewriteScope;
+}
+
+const DOMINANT_SCORE_MARGIN = 0.05;
+
 const REWRITE_PROMPT = ChatPromptTemplate.fromMessages([
   [
     "system",
-    `Given the conversation history and a follow-up question, rewrite the follow-up question into a clear, self-contained search query.
+    `Given the conversation history, the currently active course, and a follow-up question, rewrite the follow-up into a clear, self-contained search query AND classify its scope.
+Currently active course: {activeCourseName}
+
 Rules:
-1. Always replace pronouns or vague references ("it", "this", "this course", "that lesson") with the EXACT course title, lesson title, or topic from the conversation history.
-2. Do NOT answer the question. Return ONLY the rewritten standalone query.`,
+1. Replace pronouns or vague references ("it", "this", "this course", "that lesson") with the EXACT course title, lesson title, or topic from the conversation history.
+2. Classify "scope":
+   - "ACTIVE_COURSE": follow-up asking specifically about the currently active course (e.g., its prerequisites, price, syllabus, benefits, level, certificate).
+   - "GENERAL_OR_SWITCH": asking about the whole catalog, comparing two or more courses, switching to a different course, or asking a general unrelated question.
+   - If Currently active course is "None", always set "scope" to "GENERAL_OR_SWITCH".
+3. Do NOT answer the question. Return ONLY valid JSON with no markdown fences:
+{{"query":"<standalone search query>","scope":"ACTIVE_COURSE"}}`,
   ],
   new MessagesPlaceholder("history"),
   ["human", "{question}"],
 ]);
 
+function parseRewriteResponse(
+  raw: string,
+  fallbackQuery: string,
+  hasActiveCourse: boolean
+): RewriteResult {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    const query =
+      typeof parsed?.query === "string" && parsed.query.trim()
+        ? parsed.query.trim()
+        : fallbackQuery;
+    const scope: RewriteScope =
+      hasActiveCourse && parsed?.scope === "ACTIVE_COURSE"
+        ? "ACTIVE_COURSE"
+        : "GENERAL_OR_SWITCH";
+    return { query, scope };
+  } catch {
+    return {
+      query: cleaned || fallbackQuery,
+      scope: hasActiveCourse ? "ACTIVE_COURSE" : "GENERAL_OR_SWITCH",
+    };
+  }
+}
+
 async function rewriteFollowUpQuestion(
   question: string,
-  history: ChatTurn[]
-): Promise<string> {
-  if (history.length === 0) return question;
+  history: ChatTurn[],
+  activeCourse: ActiveCourseState | null
+): Promise<RewriteResult> {
+  if (history.length === 0) {
+    return { query: question, scope: "GENERAL_OR_SWITCH" };
+  }
 
   const rewriteChain = REWRITE_PROMPT.pipe(chatModel).pipe(new StringOutputParser());
-  const rewritten = await rewriteChain.invoke({
+  const raw = await rewriteChain.invoke({
+    activeCourseName: activeCourse?.courseName || "None",
     history: toLangChainMessages(history),
     question,
   });
 
-  return rewritten.trim() || question;
+  return parseRewriteResponse(raw, question, Boolean(activeCourse));
+}
+
+/**
+ * Picks a single course to pin in Redis for public follow-ups only when
+ * retrieval identifies one clear winner (either the sole course overview
+ * or beating the runner-up by DOMINANT_SCORE_MARGIN).
+ */
+function detectDominantCourse(
+  chunks: RetrievedChunk[]
+): ActiveCourseState | null {
+  const bestByCourse = new Map<string, { courseName: string; score: number }>();
+
+  for (const chunk of chunks) {
+    const m = chunk.metadata;
+    if (m?.type !== "course_overview" || !m?.courseId) continue;
+
+    const courseId = String(m.courseId);
+    const courseName = String(m.courseName || "");
+    const existing = bestByCourse.get(courseId);
+    if (!existing || chunk.score > existing.score) {
+      bestByCourse.set(courseId, { courseName, score: chunk.score });
+    }
+  }
+
+  const ranked = Array.from(bestByCourse.entries())
+    .map(([courseId, info]) => ({ courseId, ...info }))
+    .sort((a, b) => b.score - a.score);
+
+  if (ranked.length === 0) return null;
+  if (
+    ranked.length === 1 ||
+    ranked[0].score - ranked[1].score >= DOMINANT_SCORE_MARGIN
+  ) {
+    return { courseId: ranked[0].courseId, courseName: ranked[0].courseName };
+  }
+
+  return null;
 }
 
 function formatContext(chunks: RetrievedChunk[]): string {
@@ -143,19 +234,49 @@ async function prepareRagExecution({
   minScore = 0.45,
   memoryKey,
 }: AskOptions) {
-  const history = memoryKey ? await getChatHistory(memoryKey) : [];
-  const searchQuery = await rewriteFollowUpQuestion(question, history);
+  const [history, activeCourse] = await Promise.all([
+    memoryKey ? getChatHistory(memoryKey) : Promise.resolve([]),
+    mode === "public" && memoryKey
+      ? getActiveCourse(memoryKey)
+      : Promise.resolve(null),
+  ]);
+
+  const rewrite = await rewriteFollowUpQuestion(question, history, activeCourse);
+  const pinnedCourseId =
+    mode === "public" && activeCourse && rewrite.scope === "ACTIVE_COURSE"
+      ? activeCourse.courseId
+      : undefined;
 
   const chunks = await searchKnowledge({
-    query: searchQuery,
+    query: rewrite.query,
     mode,
     courseId,
+    pinnedCourseId,
     topK,
     minScore,
   });
 
   if (chunks.length === 0) {
     return { empty: true as const, fallback: getFallbackMessage(mode) };
+  }
+
+  let pinAction:
+    | { type: "set"; course: ActiveCourseState }
+    | { type: "clear" }
+    | { type: "none" } = { type: "none" };
+
+  if (mode === "public" && memoryKey) {
+    if (pinnedCourseId && activeCourse) {
+      // Refresh TTL while user stays focused on the pinned course
+      pinAction = { type: "set", course: activeCourse };
+    } else {
+      const dominant = detectDominantCourse(chunks);
+      if (dominant) {
+        pinAction = { type: "set", course: dominant };
+      } else if (activeCourse) {
+        pinAction = { type: "clear" };
+      }
+    }
   }
 
   const prompt = ChatPromptTemplate.fromMessages([
@@ -182,7 +303,23 @@ Question: {question}`,
       question,
     },
     sources: buildCitations(chunks),
+    pinAction,
   };
+}
+
+async function applyPinAction(
+  memoryKey: string | undefined,
+  pinAction:
+    | { type: "set"; course: ActiveCourseState }
+    | { type: "clear" }
+    | { type: "none" }
+) {
+  if (!memoryKey || pinAction.type === "none") return;
+  if (pinAction.type === "set") {
+    await setActiveCourse(memoryKey, pinAction.course);
+  } else {
+    await clearActiveCourse(memoryKey);
+  }
 }
 
 /**
@@ -197,7 +334,10 @@ export async function askKnowledgeBase(options: AskOptions): Promise<AskResult> 
   const answer = (await prep.chain.invoke(prep.input)).trim();
 
   if (options.memoryKey) {
-    await appendChatHistory(options.memoryKey, options.question, answer);
+    await Promise.all([
+      appendChatHistory(options.memoryKey, options.question, answer),
+      applyPinAction(options.memoryKey, prep.pinAction),
+    ]);
   }
 
   return { answer, sources: prep.sources };
@@ -229,7 +369,10 @@ export async function streamKnowledgeBase(
   const answer = fullAnswer.trim();
 
   if (options.memoryKey && answer) {
-    await appendChatHistory(options.memoryKey, options.question, answer);
+    await Promise.all([
+      appendChatHistory(options.memoryKey, options.question, answer),
+      applyPinAction(options.memoryKey, prep.pinAction),
+    ]);
   }
 
   return { answer, sources: prep.sources };

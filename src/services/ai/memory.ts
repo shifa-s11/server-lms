@@ -6,8 +6,67 @@ export interface ChatTurn {
   content: string;
 }
 
+export interface ActiveCourseState {
+  courseId: string;
+  courseName: string;
+}
+
 const MAX_HISTORY_MESSAGES = 6; // Last 3 user+AI turns
 const MEMORY_TTL_SECONDS = 7200; // 2 hours
+
+/**
+ * Derives the sibling Redis key for pinned public course state.
+ * Shares the exact ownerId:mode:scope:sessionId isolation of memoryKey.
+ */
+function buildActiveCourseKey(memoryKey: string): string {
+  return `ai_active:${memoryKey.replace(/^ai_mem:/, "")}`;
+}
+
+export async function getActiveCourse(
+  memoryKey: string
+): Promise<ActiveCourseState | null> {
+  try {
+    const raw = await redis.get(buildActiveCourseKey(memoryKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.courseId === "string" &&
+      parsed.courseId.trim() &&
+      typeof parsed.courseName === "string"
+    ) {
+      return {
+        courseId: parsed.courseId.trim(),
+        courseName: parsed.courseName.trim(),
+      };
+    }
+    return null;
+  } catch (err) {
+    console.error("Failed to read AI active course state:", err);
+    return null;
+  }
+}
+
+export async function setActiveCourse(
+  memoryKey: string,
+  course: ActiveCourseState
+): Promise<void> {
+  try {
+    await redis.set(buildActiveCourseKey(memoryKey), JSON.stringify(course), {
+      EX: MEMORY_TTL_SECONDS,
+    });
+  } catch (err) {
+    console.error("Failed to save AI active course state:", err);
+  }
+}
+
+export async function clearActiveCourse(memoryKey: string): Promise<void> {
+  try {
+    await redis.del(buildActiveCourseKey(memoryKey));
+  } catch (err) {
+    console.error("Failed to clear AI active course state:", err);
+  }
+}
 
 /**
  * Builds a tenant-safe Redis key so users cannot access another user's
