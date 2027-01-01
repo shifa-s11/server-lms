@@ -66,8 +66,10 @@ Rules:
 const REWRITE_PROMPT = ChatPromptTemplate.fromMessages([
   [
     "system",
-    `Given the conversation history and a follow-up question, rewrite the follow-up question into a clear, standalone search query.
-Do NOT answer the question. Only return the rewritten standalone question (or the original question if it is already standalone).`,
+    `Given the conversation history and a follow-up question, rewrite the follow-up question into a clear, self-contained search query.
+Rules:
+1. Always replace pronouns or vague references ("it", "this", "this course", "that lesson") with the EXACT course title, lesson title, or topic from the conversation history.
+2. Do NOT answer the question. Return ONLY the rewritten standalone query.`,
   ],
   new MessagesPlaceholder("history"),
   ["human", "{question}"],
@@ -137,7 +139,7 @@ async function prepareRagExecution({
   question,
   mode = "public",
   courseId,
-  topK = 4,
+  topK = 6,
   minScore = 0.45,
   memoryKey,
 }: AskOptions) {
