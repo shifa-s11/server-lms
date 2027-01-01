@@ -3,6 +3,10 @@ import { Request, Response, NextFunction } from "express";
 import ErrorHandler from "../utils/ErrorHandler";
 import cloudinary from 'cloudinary'
 import { createCourse, getAllCourseService } from "../services/course.service";
+import {
+  deleteCourseFromVectorDB,
+  syncCourseToVectorDB,
+} from "../services/ai/syncService";
 import CourseModel from "../models/course.model";
 import { redis } from './../config/redis';
 import mongoose from "mongoose";
@@ -31,6 +35,7 @@ export const uploadCourse = CatchAsyncError(async (req: Request, res: Response, 
         }
 
         const course = await createCourse(data);
+        void syncCourseToVectorDB(String(course._id));
 
         res.status(201).json({
             success: true,
@@ -90,6 +95,8 @@ if (thumbnail?.public_id) {
       new: true,
       runValidators: true,
     });
+
+    void syncCourseToVectorDB(String(courseId));
 
     return res.status(200).json({
       success: true,
@@ -249,6 +256,7 @@ res.status(200).json({
     success:true,
     course
 })
+void syncCourseToVectorDB(String(courseId));
 
     }
     catch (error: any) {
@@ -328,6 +336,7 @@ try{
     success:true,
     course
 })
+void syncCourseToVectorDB(String(courseId));
     }catch (error: any) {
         console.error("Error:", error);
         return next(new ErrorHandler(error.message, 500));
@@ -391,6 +400,7 @@ await redis.set(courseId,JSON.stringify(course),{ EX: 604800 })
     success:true,
     course
 })
+void syncCourseToVectorDB(String(courseId));
     }catch (error: any) {
         console.error("Error:", error);
         return next(new ErrorHandler(error.message, 500));
@@ -430,6 +440,7 @@ const review = course?.reviews?.find((rev: any) => rev._id.toString() === review
     success:true,
     course
 })
+void syncCourseToVectorDB(String(courseId));
     }
 catch (error: any) {
         console.error("Error:", error);
@@ -656,6 +667,7 @@ getAllCourseService(res);
 
       await course.deleteOne();
       await redis.del(id);
+      void deleteCourseFromVectorDB(String(id));
 
       res.status(200).json({
         success: true,

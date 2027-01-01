@@ -3,6 +3,7 @@ import { Request, Response, NextFunction } from "express";
 import ErrorHandler from "../utils/ErrorHandler";
 import LayoutModel from "../models/layout.model"; // import your layout model
 import cloudinary from "cloudinary";
+import { syncFaqsToVectorDB } from "../services/ai/syncService";
 
 // Create layout
 // export const createLayout = CatchAsyncError(
@@ -142,6 +143,9 @@ export const createLayout = CatchAsyncError(
       }
 
       const layout = await LayoutModel.create(layoutData);
+      if (type === "FAQ") {
+        void syncFaqsToVectorDB();
+      }
 
       res.status(201).json({
         success: true,
@@ -192,6 +196,8 @@ export const editLayout = CatchAsyncError(
           { faq },
           { new: true }
         );
+
+        void syncFaqsToVectorDB();
 
         return res.status(200).json({
           success: true,
